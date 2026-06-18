@@ -1,0 +1,22 @@
+# Build
+build/
+
+# macOS
+.DS_Store
+
+# Editor / IDE
+.cursor/
+.vscode/
+*.swp
+*~
+
+# Compiled objects (outside build/)
+*.o
+*.a
+*.so
+
+# CMake (if configured in-tree)
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
