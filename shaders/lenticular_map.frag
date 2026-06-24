@@ -20,6 +20,7 @@ uniform vec2  u_displaySize;
 
 uniform int   u_mosaicCols;
 uniform int   u_mosaicRows;
+uniform int   u_mosaicReverse;
 
 uniform int   u_screenOffsetX;
 uniform int   u_screenOffsetY;
@@ -88,11 +89,17 @@ vec2 getViewUV(int view)
     int tiles = max(cols * rows, 1);
 
     int tileIndex = posmod(view, tiles);
-    int col = (cols - 1) - (tileIndex % cols);
-    int row = tileIndex / cols;
+    int col, row;
+    if (u_mosaicReverse != 0) {
+        col = (cols - 1) - (tileIndex % cols);
+        row = (rows - 1) - (tileIndex / cols);
+    } else {
+        col = tileIndex % cols;
+        row = tileIndex / cols;
+    }
 
     vec2 grid = vec2(float(cols), float(rows));
-    return (mosaicContentUV() + vec2(float(col), float(row))) / grid;
+    return (TexCoord + vec2(float(col), float(row))) / grid;
 }
 
 void main()

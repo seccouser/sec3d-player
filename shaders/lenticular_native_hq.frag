@@ -30,6 +30,7 @@ uniform int   u_screenFineX;
 uniform int   u_screenFineY;
 uniform int   u_heightAdjust;    // ref_h - cur_h (flip=0: Resize-Kompensation)
 uniform vec2  u_calibSize;       // Start-Fenstergröße (Mosaic-UV, unabhängig von TexCoord)
+uniform int   u_debugViews;      // 1 = F5 Rot/Schwarz (nur R-Subpixel bei View 0)
 
 int posmod(int a, int b) {
     if (b == 0) return 0;
@@ -45,7 +46,7 @@ int getDistributedView(int virtualView, int virtualCount, int sourceCount) {
     return posmod(src, sourceCount);
 }
 
-// Mosaic-Position: Phase-kompensiert und auf aktuelle Fensterfläche gestreckt.
+// Mosaic-Position bei Resize (nur noch für Tests/Map; HQ nutzt TexCoord).
 vec2 mosaicContentUV() {
     vec2 cur = max(u_displaySize, vec2(1.0));
     vec2 cal = max(u_calibSize, vec2(1.0));
@@ -81,14 +82,16 @@ vec2 getViewUV(int view) {
     int col, row;
     if (u_mosaicReverse != 0) {
         col = (cols - 1) - (tileIndex % cols);
-        row = tileIndex / cols;
-    } else {
-        col = tileIndex % cols;
         row = (rows - 1) - (tileIndex / cols);
+    } else {
+        /* Wie referenz/native_mit_hq_rendering_3d_test.frag (kein Zeilen-Flip). */
+        col = tileIndex % cols;
+        row = tileIndex / cols;
     }
 
     vec2 grid = vec2(float(cols), float(rows));
-    return (mosaicContentUV() + vec2(float(col), float(row))) / grid;
+    /* Referenz nutzt interpoliertes uv (TexCoord), nicht gl_FragCoord. */
+    return (TexCoord + vec2(float(col), float(row))) / grid;
 }
 
 void main() {
@@ -102,11 +105,9 @@ void main() {
         yt = (height - 1) - int(gl_FragCoord.y);
     }
 
-    float phys_x = gl_FragCoord.x + float(u_screenOffsetX) + float(u_screenFineX);
-    float phys_y = float(yt) - float(u_screenOffsetY) + float(u_screenFineY);
-    if (u_flipAngle == 0) {
-        phys_y += float(u_heightAdjust);
-    }
+    /* Phasenberechnung wie referenz/native_mit_hq_rendering_3d_test.frag (normal path). */
+    float phys_x = gl_FragCoord.x + float(u_screenOffsetX);
+    float phys_y = float(yt) - float(u_screenOffsetY);
     float phys_int_part = floor(phys_y * wz_f / safeWn);
 
     float base_this = phys_x * 3.0 + phys_int_part;
@@ -160,6 +161,14 @@ void main() {
         mosaicViewR = posmod(iwert.r + u_viewstart, tiles);
         mosaicViewG = posmod(iwert.g + u_viewstart, tiles);
         mosaicViewB = posmod(iwert.b + u_viewstart, tiles);
+    }
+
+    if (u_debugViews != 0) {
+        /* Wie referenz redblackTest: nur R-Subpixel bei View 0 rot, Rest schwarz. */
+        vec3 col = vec3(0.0);
+        if (iwert.r == 0) col.r = 1.0;
+        FragColor = vec4(col, 1.0);
+        return;
     }
 
     vec3 col;

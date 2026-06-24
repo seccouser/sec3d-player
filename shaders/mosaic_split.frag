@@ -24,16 +24,14 @@ vec2 getViewUV(int view)
     int tiles = max(cols * rows, 1);
 
     int tileIndex = posmod(view, tiles);
-
     int col, row;
     if (u_mosaicReverse != 0) {
-        // rmosaic: Tile 0 = unten-rechts
         col = (cols - 1) - (tileIndex % cols);
-        row = tileIndex / cols;
-    } else {
-        // Standard: Tile 0 = oben-links
-        col = tileIndex % cols;
         row = (rows - 1) - (tileIndex / cols);
+    } else {
+        /* Wie Referenz/native_mit_hq: Tile 0 = oben-links, Zeile 0 oben. */
+        col = tileIndex % cols;
+        row = tileIndex / cols;
     }
 
     vec2 grid = vec2(float(cols), float(rows));

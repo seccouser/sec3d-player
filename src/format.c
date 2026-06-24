@@ -179,6 +179,11 @@ const char *format_split_shader(ViewFormat fmt)
     }
 }
 
+bool format_uses_view_split(ViewFormat fmt)
+{
+    return format_split_shader(fmt) != NULL;
+}
+
 // ---------------------------------------------------------------------------
 const char *format_name(ViewFormat fmt)
 {

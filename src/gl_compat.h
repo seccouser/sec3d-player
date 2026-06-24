@@ -25,7 +25,12 @@
 
 #else
     // Linux / andere Unix
-    #define GL_GLEXT_PROTOTYPES 1
-    #include <GL/gl.h>
-    #include <GL/glext.h>
+    #if defined(__aarch64__) || defined(USE_GLES)
+        #include <GLES3/gl3.h>
+        #define SEC3D_GLES 1
+    #else
+        #define GL_GLEXT_PROTOTYPES 1
+        #include <GL/gl.h>
+        #include <GL/glext.h>
+    #endif
 #endif

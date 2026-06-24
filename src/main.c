@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <string.h>
+#include <time.h>
+#include <signal.h>
+#include <unistd.h>
+#include <errno.h>
 
 #include <SDL2/SDL.h>
 
@@ -14,6 +18,7 @@
 #include "config.h"
 #include "screen_map.h"
 #include "osd.h"
+#include "display.h"
 
 // ---------------------------------------------------------------------------
 // Konfiguration
@@ -27,6 +32,24 @@
 #define SHADER_LENT_NATIVE_HQ "shaders/lenticular_native_hq.frag"
 #define SHADER_LENT_MAP    "shaders/lenticular_map.frag"
 #define SHADER_LENT_TEST   "shaders/lenticular_test.frag"
+
+static volatile sig_atomic_t g_stop_requested = 0;
+
+static void on_stop_signal(int sig)
+{
+    (void)sig;
+    g_stop_requested = 1;
+    /* Kein VT/fbcon hier — sonst schwarzer Bildschirm während der Player noch läuft. */
+}
+
+static void install_stop_signals(void)
+{
+    struct sigaction sa = { .sa_handler = on_stop_signal };
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT,  &sa, NULL);
+}
 
 // ---------------------------------------------------------------------------
 // Hilfsfunktion: Shader-Pfad relativ zum Binary aufbauen
@@ -49,7 +72,10 @@ static void make_shader_path(const char *binary, const char *rel,
 // ---------------------------------------------------------------------------
 static bool apply_display_mode(Renderer *renderer, RenderOutputMode mode,
                                 LenticularConfig *lcfg,
+                                const ViewFormatInfo *fmt,
+                                int view_index,
                                 const char *frag_pass,
+                                const char *frag_mosaic_split,
                                 const char *frag_lent_native_hq,
                                 const char *frag_lent_map,
                                 const char *frag_test,
@@ -59,14 +85,26 @@ static bool apply_display_mode(Renderer *renderer, RenderOutputMode mode,
 {
     switch (mode) {
     case RENDER_OUTPUT_SOURCE:
-        if (!renderer_switch_fragment(renderer, frag_pass)) return false;
-        renderer_apply_output_mode(renderer, RENDER_OUTPUT_SOURCE, lcfg);
+        if (fmt && format_uses_view_split(fmt->format) && frag_mosaic_split) {
+            if (!renderer_switch_fragment(renderer, frag_mosaic_split)) return false;
+            renderer_apply_output_mode(renderer, RENDER_OUTPUT_SOURCE, lcfg);
+            renderer_set_view_split(renderer, view_index,
+                                    lcfg->mosaicCols, lcfg->mosaicRows,
+                                    lcfg->mosaicReverse, true);
+            fprintf(stderr, "[main] F3: Mosaik-Split view=%d / %d ( [ ] wechseln)\n",
+                    view_index, fmt->numViews - 1);
+        } else {
+            if (!renderer_switch_fragment(renderer, frag_pass)) return false;
+            renderer_apply_output_mode(renderer, RENDER_OUTPUT_SOURCE, lcfg);
+        }
         *skip_mpv = false;
         break;
 
     case RENDER_OUTPUT_LENTICULAR: {
         const char *frag = lcfg->use_map ? frag_lent_map : frag_lent_native_hq;
-        if (!renderer_switch_fragment(renderer, frag)) return false;
+        if (lcfg) renderer->lenticular = *lcfg;
+        if (!renderer_switch_fragment(renderer, frag))
+            return false;
         renderer_apply_output_mode(renderer, RENDER_OUTPUT_LENTICULAR, lcfg);
         *skip_mpv = false;
         if (lcfg->use_map && !renderer->lenticular_map_loaded) {
@@ -123,6 +161,212 @@ static const char *output_mode_label(RenderOutputMode mode)
     return "?";
 }
 
+typedef struct RunCtx {
+    bool             *running;
+    Player           *player;
+    Renderer         *renderer;
+    LenticularConfig *lcfg;
+    RenderOutputMode *runtime_mode;
+    bool             *skip_mpv_draw;
+    ViewFormatInfo   *fmt_info;
+    const char       *frag_pass;
+    const char       *frag_mosaic_split;
+    const char       *frag_lent_native_hq;
+    const char       *frag_lent_map;
+    const char       *frag_test;
+    const char       *map_path;
+    bool              map_generate;
+    bool              lenticular_cli;
+    int              *view_index;
+    int               max_views;
+    SDL_Window       *window;
+    Sec3dDisplay     *display;
+    int               display_index;
+} RunCtx;
+
+static void update_screen_map(RunCtx *ctx)
+{
+    if (!ctx || !ctx->renderer) return;
+    if (ctx->window) {
+        renderer_update_screen_mapping(ctx->renderer, ctx->window, ctx->display_index);
+    } else if (ctx->display) {
+        PhysicalScreenMapping map;
+        display_screen_mapping(ctx->display, &map);
+        renderer_update_screen_mapping_direct(ctx->renderer, &map);
+    }
+}
+
+static void handle_app_key(RunCtx *ctx, AppKey key, bool shift)
+{
+    if (!ctx || key == APP_KEY_NONE) return;
+
+    switch (key) {
+    case APP_KEY_QUIT:
+        *ctx->running = false;
+        fflush(stderr);
+        break;
+    case APP_KEY_PAUSE:
+        player_toggle_pause(ctx->player);
+        break;
+    case APP_KEY_SEEK_BACK:
+        player_seek(ctx->player, -5.0);
+        break;
+    case APP_KEY_SEEK_FWD:
+        player_seek(ctx->player, 5.0);
+        break;
+    case APP_KEY_RELOAD_SHADER:
+        fprintf(stderr, "[main] Shader neu laden...\n");
+        if (renderer_reload_shader(ctx->renderer))
+            fprintf(stderr, "[main] Shader OK\n");
+        else
+            fprintf(stderr, "[main] Shader-Fehler (alter Shader bleibt)\n");
+        break;
+    case APP_KEY_F3:
+        *ctx->runtime_mode = RENDER_OUTPUT_SOURCE;
+        if (apply_display_mode(ctx->renderer, *ctx->runtime_mode, ctx->lcfg,
+                               ctx->fmt_info, *ctx->view_index,
+                               ctx->frag_pass, ctx->frag_mosaic_split,
+                               ctx->frag_lent_native_hq, ctx->frag_lent_map,
+                               ctx->frag_test, ctx->map_path, ctx->map_generate,
+                               ctx->skip_mpv_draw))
+            fprintf(stderr, "[main] → %s\n", output_mode_label(*ctx->runtime_mode));
+        break;
+    case APP_KEY_F4:
+        if (*ctx->runtime_mode == RENDER_OUTPUT_LENTICULAR)
+            break;
+        *ctx->runtime_mode = RENDER_OUTPUT_LENTICULAR;
+        /* Ohne --lenticular: Native-Modus (weniger GPU-Last als HQ@4K). */
+        if (!ctx->lenticular_cli) {
+            ctx->lcfg->hq_mode = false;
+            ctx->lcfg->mstart  = 0;
+        }
+        if (ctx->fmt_info && ctx->fmt_info->format == VIEW_FMT_MOSAIC) {
+            ctx->lcfg->mosaicCols    = ctx->fmt_info->cols;
+            ctx->lcfg->mosaicRows    = ctx->fmt_info->rows;
+            ctx->lcfg->mosaicReverse = ctx->fmt_info->reverse ? 1 : 0;
+            if (ctx->fmt_info->cols * ctx->fmt_info->rows == 9 &&
+                ctx->lcfg->numViews <= 7)
+                ctx->lcfg->numViews = 8;
+        }
+        if (apply_display_mode(ctx->renderer, *ctx->runtime_mode, ctx->lcfg,
+                               ctx->fmt_info, *ctx->view_index,
+                               ctx->frag_pass, ctx->frag_mosaic_split,
+                               ctx->frag_lent_native_hq, ctx->frag_lent_map,
+                               ctx->frag_test, ctx->map_path, ctx->map_generate,
+                               ctx->skip_mpv_draw))
+            fprintf(stderr, "[main] → %s (%s)\n",
+                    output_mode_label(*ctx->runtime_mode),
+                    ctx->lcfg->use_map ? "map" : (ctx->lcfg->hq_mode ? "HQ" : "native"));
+        update_screen_map(ctx);
+        break;
+    case APP_KEY_F5:
+        *ctx->runtime_mode = RENDER_OUTPUT_TEST;
+        if (apply_display_mode(ctx->renderer, *ctx->runtime_mode, ctx->lcfg,
+                               ctx->fmt_info, *ctx->view_index,
+                               ctx->frag_pass, ctx->frag_mosaic_split,
+                               ctx->frag_lent_native_hq, ctx->frag_lent_map,
+                               ctx->frag_test, ctx->map_path, ctx->map_generate,
+                               ctx->skip_mpv_draw))
+            fprintf(stderr, "[main] → %s\n", output_mode_label(*ctx->runtime_mode));
+        update_screen_map(ctx);
+        break;
+    case APP_KEY_F8:
+        if (*ctx->runtime_mode == RENDER_OUTPUT_LENTICULAR && !ctx->lcfg->use_map) {
+            ctx->lcfg->hq_mode = !ctx->lcfg->hq_mode;
+            ctx->lcfg->mstart = 0;
+            renderer_apply_output_mode(ctx->renderer, RENDER_OUTPUT_LENTICULAR, ctx->lcfg);
+            int virt = ctx->lcfg->hq_mode ? (ctx->lcfg->wn * ctx->lcfg->numViews)
+                                          : ctx->lcfg->numViews;
+            fprintf(stderr,
+                "[main] %s-Modus (mstart 0..%d, Schritt=%s)\n",
+                ctx->lcfg->hq_mode ? "HQ" : "Native",
+                virt - 1,
+                ctx->lcfg->hq_mode ? "1/wn native" : "1 native");
+        } else if (ctx->lcfg->use_map) {
+            fprintf(stderr, "[main] F8 nicht im Map-Modus (nur Native/HQ)\n");
+        }
+        break;
+    case APP_KEY_VIEW_PREV:
+        if (ctx->renderer->view_split_active && ctx->max_views > 1) {
+            *ctx->view_index = (*ctx->view_index - 1 + ctx->max_views) % ctx->max_views;
+            renderer_set_view_index(ctx->renderer, *ctx->view_index);
+            fprintf(stderr, "[main] view=%d / %d\n", *ctx->view_index, ctx->max_views - 1);
+        }
+        break;
+    case APP_KEY_VIEW_NEXT:
+        if (ctx->renderer->view_split_active && ctx->max_views > 1) {
+            *ctx->view_index = (*ctx->view_index + 1) % ctx->max_views;
+            renderer_set_view_index(ctx->renderer, *ctx->view_index);
+            fprintf(stderr, "[main] view=%d / %d\n", *ctx->view_index, ctx->max_views - 1);
+        }
+        break;
+    case APP_KEY_F6:
+    case APP_KEY_F7: {
+        int dir = (key == APP_KEY_F6) ? 1 : -1;
+        if (*ctx->runtime_mode == RENDER_OUTPUT_LENTICULAR && !ctx->lcfg->use_map &&
+            shift && !ctx->lcfg->hq_mode) {
+            ctx->lcfg->viewstart += dir;
+            renderer_update_lenticular_params(ctx->renderer, ctx->lcfg);
+            fprintf(stderr, "[main] viewstart=%d\n", ctx->lcfg->viewstart);
+            break;
+        }
+        if (*ctx->runtime_mode == RENDER_OUTPUT_LENTICULAR ||
+            *ctx->runtime_mode == RENDER_OUTPUT_TEST) {
+            if (ctx->lcfg->use_map && *ctx->runtime_mode == RENDER_OUTPUT_LENTICULAR) {
+                ctx->lcfg->trackOffset += (float)dir;
+                renderer_set_track_offset(ctx->renderer, ctx->lcfg->trackOffset);
+                fprintf(stderr, "[main] trackOffset=%.0f\n", ctx->lcfg->trackOffset);
+            } else {
+                adjust_mstart(ctx->lcfg, dir);
+                renderer_update_lenticular_params(ctx->renderer, ctx->lcfg);
+                if (ctx->lcfg->hq_mode &&
+                    (*ctx->runtime_mode == RENDER_OUTPUT_LENTICULAR ||
+                     *ctx->runtime_mode == RENDER_OUTPUT_TEST)) {
+                    int hv = ctx->lcfg->wn * ctx->lcfg->numViews;
+                    fprintf(stderr, "[main] mstart=%d / %d (HQ, ~1/%d native)\n",
+                            ctx->lcfg->mstart, hv - 1, ctx->lcfg->wn);
+                } else {
+                    fprintf(stderr, "[main] mstart=%d / %d (native)\n",
+                            ctx->lcfg->mstart,
+                            (ctx->lcfg->numViews > 0 ? ctx->lcfg->numViews : 1) - 1);
+                }
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+#ifdef SEC3D_USE_SDL
+static AppKey sdl_key_to_app(SDL_Keycode sym)
+{
+    switch (sym) {
+    case SDLK_q:           return APP_KEY_QUIT;
+    case SDLK_ESCAPE:      return APP_KEY_QUIT;
+    case SDLK_SPACE:       return APP_KEY_PAUSE;
+    case SDLK_LEFT:        return APP_KEY_SEEK_BACK;
+    case SDLK_RIGHT:       return APP_KEY_SEEK_FWD;
+    case SDLK_r:           return APP_KEY_RELOAD_SHADER;
+    case SDLK_F3:          return APP_KEY_F3;
+    case SDLK_F4:          return APP_KEY_F4;
+    case SDLK_F5:          return APP_KEY_F5;
+    case SDLK_F6:          return APP_KEY_F6;
+    case SDLK_F7:          return APP_KEY_F7;
+    case SDLK_F8:          return APP_KEY_F8;
+    case SDLK_LEFTBRACKET: return APP_KEY_VIEW_PREV;
+    case SDLK_RIGHTBRACKET:return APP_KEY_VIEW_NEXT;
+    default:               return APP_KEY_NONE;
+    }
+}
+#endif
+
+static void *drm_gl_proc_wrapper(void *ctx, const char *name)
+{
+    return display_get_gl_proc((Sec3dDisplay *)ctx, name);
+}
+
 typedef struct OsdAppCtx {
     SDL_Window       *window;
     Renderer         *renderer;
@@ -177,6 +421,11 @@ static void print_usage(const char *prog)
         "  --hq                  HQ-Modus beim Start (Standard, F8 umschaltbar)\n"
         "  --native              Nur Native-Views (kein HQ, grobere F6/F7-Schritte)\n"
         "  --display N           Ziel-Monitor (0=primär, 1=zweiter, …; Standard: 0)\n"
+        "  --drm                 DRM/KMS direkt (Rock 5B, empfohlen)\n"
+        "  --drm-red             Nur rotes Testbild (KMS-Diagnose, kein Video)\n"
+        "  --drm-sdl             SDL KMSDRM-Backend (Alternative)\n"
+        "  --drm-native          Alias für --drm\n"
+        "  --drm-device <dev>    DRM-Gerät (Standard: /dev/dri/card0)\n"
         "  --window              Fenster-Modus erzwingen (nur zum Testen!)\n"
         "  --no-osd              Eigene Steuerleiste ausblenden\n\n"
         "Format-Erkennung (automatisch aus Dateiname, format=auto):\n"
@@ -210,6 +459,10 @@ static void print_usage(const char *prog)
 // ---------------------------------------------------------------------------
 int main(int argc, char *argv[])
 {
+    /* Sofort sichtbar bei Redirect (> out.txt) und vor langem DRM-Init */
+    setvbuf(stderr, NULL, _IONBF, 0);
+    setvbuf(stdout, NULL, _IONBF, 0);
+
     if (argc < 2) { print_usage(argv[0]); return 1; }
 
     // ------------------------------------------------------------------
@@ -222,6 +475,10 @@ int main(int argc, char *argv[])
     const char *config_path  = NULL;
     bool use_lenticular      = false;
     bool force_window        = false;
+    bool use_sdl_kmsdrm      = false;
+    bool use_drm_red         = false;
+    bool use_drm_native      = false;
+    const char *drm_device   = NULL;
     bool use_testshader      = false;
     bool use_osd             = true;
     const char *custom_frag  = NULL;
@@ -254,6 +511,10 @@ int main(int argc, char *argv[])
                                                           app_cfg.mosaic_reverse = true;
                                                           reverse_cli_set = true; }
         else if (strcmp(argv[i], "--window")      == 0) { force_window = true; }
+        else if (strcmp(argv[i], "--drm")         == 0) { use_drm_native = true; }
+        else if (strcmp(argv[i], "--drm-red")     == 0) { use_drm_red = true; use_drm_native = true; }
+        else if (strcmp(argv[i], "--drm-sdl")     == 0) { use_sdl_kmsdrm = true; }
+        else if (strcmp(argv[i], "--drm-native") == 0) { use_drm_native = true; }
         else if (strcmp(argv[i], "--no-osd")      == 0) { use_osd = false; }
         else if (strcmp(argv[i], "--map-generate") == 0) { map_generate_cli = true; }
         else if (strcmp(argv[i], "--calc")        == 0) { calc_cli = true; }
@@ -274,6 +535,9 @@ int main(int argc, char *argv[])
             else if (strcmp(argv[i], "--wz")      == 0) { lcfg.wz = atoi(argv[++i]); wz_cli_set = true; }
             else if (strcmp(argv[i], "--mstart")  == 0) { lcfg.mstart = atoi(argv[++i]); mstart_cli_set = true; }
             else if (strcmp(argv[i], "--display") == 0) { display_index = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--drm-device") == 0) {
+                drm_device = argv[++i]; use_drm_native = true;
+            }
             else if (strcmp(argv[i], "--map")     == 0) {
                 map_path_cli = argv[++i]; map_cli_set = true;
             }
@@ -329,7 +593,45 @@ int main(int argc, char *argv[])
     else if (hq_cli || app_cfg.hq)
         lcfg.hq_mode = true;
 
-    if (!video_path && !use_testshader) { print_usage(argv[0]); return 1; }
+    if (!video_path && !use_testshader && !use_drm_red) { print_usage(argv[0]); return 1; }
+
+    if (video_path && access(video_path, R_OK) != 0) {
+        fprintf(stderr, "[main] FEHLER: Video nicht lesbar: %s\n         %s\n",
+                video_path, strerror(errno));
+        if (geteuid() == 0)
+            fprintf(stderr,
+                "[main] Tipp: sudo kann /mnt/ssd oft nicht lesen – kopieren nach "
+                "/home/rock/Videos/ oder als User rock starten.\n");
+        return 1;
+    }
+
+    if (use_drm_red) {
+        setenv("SEC3D_DRM_RED", "1", 1);
+        fprintf(stderr, "[main] DRM-Rot-Test: nur glClear rot, kein mpv/Shader\n");
+    }
+
+    if (use_sdl_kmsdrm || use_drm_native) {
+        use_osd = false;
+        force_window = false;
+    }
+    if (use_drm_native)
+        fprintf(stderr, "[main] DRM-Modus: direkte KMS-Ausgabe (kein OSD)\n");
+
+    install_stop_signals();
+
+    if (use_drm_native && !getenv("SEC3D_LOG_TTY")) {
+        const char *logpath = getenv("SEC3D_LOG");
+        if (!logpath || !logpath[0])
+            logpath = "/home/rock/projekte/sec3d-player.log";
+        FILE *logf = fopen(logpath, "a");
+        if (logf) {
+            dup2(fileno(logf), STDERR_FILENO);
+            setvbuf(stderr, NULL, _IONBF, 0);
+            fprintf(stderr,
+                "[main] stderr → %s (SEC3D_LOG_TTY=1 für Ausgabe auf Konsole)\n",
+                logpath);
+        }
+    }
 
     // ------------------------------------------------------------------
     // Format auflösen (Phase 2: Auto-Erkennung oder --format)
@@ -345,11 +647,21 @@ int main(int argc, char *argv[])
             }
             if (!reverse_cli_set)
                 lcfg.mosaicReverse = fmt_info.reverse ? 1 : 0;
+            if (!views_cli_set && fmt_info.format == VIEW_FMT_MOSAIC) {
+                int tiles = fmt_info.cols * fmt_info.rows;
+                /* SECCO/mp3d: 3x3-Mosaik typisch 8 Lentikular-Views (nicht 7 wie 4x4) */
+                if (tiles == 9 && lcfg.numViews <= 7)
+                    lcfg.numViews = 8;
+            }
             fprintf(stderr,
                 "[main] Format erkannt: %s (%dx%d, %d Quell-Views%s)\n",
                 format_name(fmt_info.format),
                 fmt_info.cols, fmt_info.rows, fmt_info.numViews,
                 fmt_info.reverse ? ", reverse" : "");
+            if (fmt_info.format == VIEW_FMT_MOSAIC && !lcfg.mosaicReverse)
+                fprintf(stderr,
+                    "[main] Hinweis: bei vertauschten Tiles `--reverse` testen "
+                    "(Referenz: chips_ahoy als .rmosaic.3x3.)\n");
         } else {
             fprintf(stderr,
                 "[main] Kein Format im Dateinamen – Mosaic-Fallback %dx%d\n",
@@ -382,66 +694,118 @@ int main(int argc, char *argv[])
     }
 
     // ------------------------------------------------------------------
-    // SDL2 + OpenGL initialisieren
+    // Display: DRM/KMS oder SDL2 + OpenGL
     // ------------------------------------------------------------------
-    if (SDL_Init(SDL_INIT_VIDEO) < 0) {
-        fprintf(stderr, "[main] SDL_Init: %s\n", SDL_GetError()); return 1;
-    }
+    bool lenticular_fullscreen = use_lenticular && !force_window && !use_testshader
+                                 && !use_drm_native && !use_sdl_kmsdrm;
+    Sec3dDisplay *drm_display = NULL;
+    SDL_Window *window = NULL;
+    SDL_GLContext gl_ctx = NULL;
+    int draw_w = DEFAULT_WIDTH, draw_h = DEFAULT_HEIGHT;
 
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+    if (use_drm_native) {
+        drm_display = display_drm_create(drm_device, display_index);
+        if (!drm_display) {
+            fprintf(stderr, "[main] DRM-Init fehlgeschlagen\n");
+            return 1;
+        }
+        display_global_set(drm_display);
+        display_get_size(drm_display, &draw_w, &draw_h);
+        fprintf(stderr, "[main] Drawable: %dx%d px (native)\n", draw_w, draw_h);
+    } else {
+        if (use_sdl_kmsdrm) {
+            setenv("SDL_VIDEODRIVER", "kmsdrm", 1);
+            setenv("SDL_KMSDRM_REQUIRE_DRM_MASTER", "1", 1);
+            if (drm_device && drm_device[0]) {
+                const char *card = strrchr(drm_device, '/');
+                card = card ? card + 1 : drm_device;
+                if (strncmp(card, "card", 4) == 0 && card[4] >= '0' && card[4] <= '9') {
+                    char idx[8];
+                    snprintf(idx, sizeof(idx), "%c", card[4]);
+                    setenv("SDL_KMSDRM_DEVICE_INDEX", idx, 1);
+                }
+            }
+        }
+
+        if (SDL_Init(SDL_INIT_VIDEO) < 0) {
+            fprintf(stderr, "[main] SDL_Init: %s\n", SDL_GetError()); return 1;
+        }
+
+        if (use_sdl_kmsdrm) {
+            const char *vd = SDL_GetCurrentVideoDriver();
+            fprintf(stderr, "[main] SDL Video-Treiber: %s\n",
+                    vd ? vd : "(unbekannt)");
+        }
+
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+#if defined(__aarch64__) || defined(USE_GLES)
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+#else
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+#endif
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
 #ifdef __APPLE__
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
 #endif
 
-    bool lenticular_fullscreen = use_lenticular && !force_window && !use_testshader;
+        bool sdl_lenticular_fs = use_lenticular && !force_window && !use_testshader;
 
-    int pos_x = SDL_WINDOWPOS_CENTERED_DISPLAY(display_index);
-    int pos_y = SDL_WINDOWPOS_CENTERED_DISPLAY(display_index);
+        int pos_x = SDL_WINDOWPOS_CENTERED_DISPLAY(display_index);
+        int pos_y = SDL_WINDOWPOS_CENTERED_DISPLAY(display_index);
 
-    Uint32 win_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE;
-    if (lenticular_fullscreen) {
-        win_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
-        fprintf(stderr, "[main] Lentikular: Vollbild auf Monitor %d (1:1 Subpixel)\n",
-                display_index);
-    } else if (use_testshader) {
-        fprintf(stderr, "[main] Test-Shader: Fenster-Modus (kein Vollbild nötig)\n");
+        Uint32 win_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_ALLOW_HIGHDPI;
+        int win_w = DEFAULT_WIDTH, win_h = DEFAULT_HEIGHT;
+
+        if (use_sdl_kmsdrm) {
+            win_flags |= SDL_WINDOW_FULLSCREEN;
+            win_w = 0;
+            win_h = 0;
+            fprintf(stderr, "[main] SDL KMSDRM: natives Vollbild (Monitor %d)\n",
+                    display_index);
+        } else {
+            win_flags |= SDL_WINDOW_RESIZABLE;
+            if (sdl_lenticular_fs) {
+                win_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+                fprintf(stderr, "[main] Lentikular: Vollbild auf Monitor %d (1:1 Subpixel)\n",
+                        display_index);
+            } else if (use_testshader) {
+                fprintf(stderr, "[main] Test-Shader: Fenster-Modus (kein Vollbild nötig)\n");
+            }
+        }
+
+        window = SDL_CreateWindow(
+            WINDOW_TITLE, pos_x, pos_y, win_w, win_h, win_flags);
+        if (!window) {
+            fprintf(stderr, "[main] Fenster: %s\n", SDL_GetError()); SDL_Quit(); return 1;
+        }
+        SDL_RaiseWindow(window);
+
+        gl_ctx = SDL_GL_CreateContext(window);
+        if (!gl_ctx) {
+            fprintf(stderr, "[main] GL-Kontext: %s\n", SDL_GetError());
+            SDL_DestroyWindow(window); SDL_Quit(); return 1;
+        }
+
+        SDL_GL_SetSwapInterval(use_sdl_kmsdrm ? 0 : 1);
+        fprintf(stderr, "[main] OpenGL %s | GLSL %s\n",
+                glGetString(GL_VERSION), glGetString(GL_SHADING_LANGUAGE_VERSION));
+        const char *renderer = (const char *)glGetString(GL_RENDERER);
+        if (renderer)
+            fprintf(stderr, "[main] Renderer: %s\n", renderer);
+
+        display_drawable_size(window, &draw_w, &draw_h);
+        fprintf(stderr, "[main] Drawable: %dx%d px\n", draw_w, draw_h);
     }
-
-    SDL_Window *window = SDL_CreateWindow(
-        WINDOW_TITLE, pos_x, pos_y,
-        DEFAULT_WIDTH, DEFAULT_HEIGHT, win_flags);
-    if (!window) {
-        fprintf(stderr, "[main] Fenster: %s\n", SDL_GetError()); SDL_Quit(); return 1;
-    }
-    SDL_RaiseWindow(window);
-
-    SDL_GLContext gl_ctx = SDL_GL_CreateContext(window);
-    if (!gl_ctx) {
-        fprintf(stderr, "[main] GL-Kontext: %s\n", SDL_GetError());
-        SDL_DestroyWindow(window); SDL_Quit(); return 1;
-    }
-
-    SDL_GL_SetSwapInterval(1);
-    fprintf(stderr, "[main] OpenGL %s | GLSL %s\n",
-            glGetString(GL_VERSION), glGetString(GL_SHADING_LANGUAGE_VERSION));
 
     // ------------------------------------------------------------------
-    // Player (libmpv)
-    // ------------------------------------------------------------------
-    Player *player = player_create();
-    if (!player || !player_init_render(player)) {
-        fprintf(stderr, "[main] Player init fehlgeschlagen\n"); return 1;
-    }
-
-    // ------------------------------------------------------------------
-    // Renderer – Shader-Pfade vorbereiten
+    // Renderer – Shader-Pfade (vor mpv: Preload darf nicht mit mpv-GL kollidieren)
     // ------------------------------------------------------------------
     char vert_path[1024];
     char frag_pass[1024], frag_lent_native_hq[1024], frag_lent_map[1024], frag_test[1024];
+    char frag_mosaic_split[1024] = "";
     char frag_initial[1024];
 
     make_shader_path(argv[0], SHADER_VERT, vert_path, sizeof(vert_path));
@@ -450,6 +814,11 @@ int main(int argc, char *argv[])
                       sizeof(frag_lent_native_hq));
     make_shader_path(argv[0], SHADER_LENT_MAP, frag_lent_map, sizeof(frag_lent_map));
     make_shader_path(argv[0], SHADER_LENT_TEST, frag_test, sizeof(frag_test));
+    if (format_uses_view_split(fmt_info.format)) {
+        const char *split = format_split_shader(fmt_info.format);
+        if (split)
+            make_shader_path(argv[0], split, frag_mosaic_split, sizeof(frag_mosaic_split));
+    }
 
     RenderOutputMode runtime_mode;
     if (use_testshader)
@@ -471,29 +840,56 @@ int main(int argc, char *argv[])
         strncpy(frag_initial, frag_pass, sizeof(frag_initial) - 1);
     }
 
-    int draw_w, draw_h;
-    display_drawable_size(window, &draw_w, &draw_h);
-    fprintf(stderr, "[main] Drawable: %dx%d px\n", draw_w, draw_h);
-
     Renderer *renderer = renderer_create(draw_w, draw_h, vert_path, frag_initial);
     if (!renderer) {
-        fprintf(stderr, "[main] Renderer init fehlgeschlagen\n"); return 1;
+        fprintf(stderr, "[main] Renderer init fehlgeschlagen\n");
+        if (use_drm_native) display_destroy(drm_display);
+        else { SDL_GL_DeleteContext(gl_ctx); SDL_DestroyWindow(window); SDL_Quit(); }
+        return 1;
     }
     renderer_set_display_index(renderer, display_index);
 
-    bool skip_mpv_draw = (runtime_mode == RENDER_OUTPUT_TEST);
+    fprintf(stderr, "[main] Shader-Preload (vor mpv)…\n");
+    renderer_preload_fragment(renderer, frag_pass);
+    renderer_preload_fragment(renderer, frag_lent_native_hq);
+    renderer_preload_fragment(renderer, frag_lent_map);
+    renderer_preload_fragment(renderer, frag_test);
+    if (frag_mosaic_split[0])
+        renderer_preload_fragment(renderer, frag_mosaic_split);
+
+    // ------------------------------------------------------------------
+    // Player (libmpv) — nach Shader-Preload
+    // ------------------------------------------------------------------
+    if (use_drm_native) {
+        player_set_gl_proc_loader(drm_gl_proc_wrapper, drm_display);
+        player_set_wakeup_notify(display_global_signal_wakeup);
+    }
+
+    Player *player = player_create();
+    Sec3dDrmMpvParams drm_mpv = {0};
+    bool have_drm_mpv = use_drm_native && drm_display &&
+                        display_get_drm_mpv_params(drm_display, &drm_mpv);
+    if (!player || !player_init_render_drm(player, have_drm_mpv ? &drm_mpv : NULL)) {
+        fprintf(stderr, "[main] Player init fehlgeschlagen\n");
+        renderer_destroy(renderer);
+        if (use_drm_native) display_destroy(drm_display);
+        else { SDL_GL_DeleteContext(gl_ctx); SDL_DestroyWindow(window); SDL_Quit(); }
+        return 1;
+    }
+
+    bool skip_mpv_draw = (runtime_mode == RENDER_OUTPUT_TEST) || use_drm_red;
     bool map_generate  = map_generate_cli || app_cfg.map_generate;
 
     if (use_lenticular || use_testshader) {
-        if (!apply_display_mode(renderer, runtime_mode, &lcfg,
-                                frag_pass, frag_lent_native_hq, frag_lent_map, frag_test,
+        if (!apply_display_mode(renderer, runtime_mode, &lcfg, &fmt_info, view_index,
+                                frag_pass, frag_mosaic_split[0] ? frag_mosaic_split : NULL,
+                                frag_lent_native_hq, frag_lent_map, frag_test,
                                 map_path, map_generate, &skip_mpv_draw)) {
             fprintf(stderr, "[main] Start-Modus fehlgeschlagen\n");
             renderer_destroy(renderer);
             player_destroy(player);
-            SDL_GL_DeleteContext(gl_ctx);
-            SDL_DestroyWindow(window);
-            SDL_Quit();
+            if (use_drm_native) display_destroy(drm_display);
+            else { SDL_GL_DeleteContext(gl_ctx); SDL_DestroyWindow(window); SDL_Quit(); }
             return 1;
         }
         if (runtime_mode == RENDER_OUTPUT_LENTICULAR && lcfg.use_map) {
@@ -506,9 +902,8 @@ int main(int argc, char *argv[])
                 fprintf(stderr, "[main] Map laden fehlgeschlagen – Abbruch\n");
                 renderer_destroy(renderer);
                 player_destroy(player);
-                SDL_GL_DeleteContext(gl_ctx);
-                SDL_DestroyWindow(window);
-                SDL_Quit();
+                if (use_drm_native) display_destroy(drm_display);
+                else { SDL_GL_DeleteContext(gl_ctx); SDL_DestroyWindow(window); SDL_Quit(); }
                 return 1;
             }
         }
@@ -518,7 +913,9 @@ int main(int argc, char *argv[])
 
     int max_views = fmt_info.numViews > 1 ? fmt_info.numViews : 1;
 
-    if (use_testshader && !video_path) {
+    if (use_drm_red) {
+        fprintf(stderr, "[main] Kein Video – roter KMS-Test\n");
+    } else if (use_testshader && !video_path) {
         fprintf(stderr, "[main] Test-Shader-Modus – kein Video geladen.\n");
     } else if (video_path) {
         player_load_file(player, video_path);
@@ -528,14 +925,38 @@ int main(int argc, char *argv[])
         "[main] Modus: %s | F3=2D  F4=3D  F5=Test  F6/F7=Phase  F8=HQ\n",
         output_mode_label(runtime_mode));
 
+    bool running = true;
+
+    RunCtx run_ctx = {
+        .running         = &running,
+        .player          = player,
+        .renderer        = renderer,
+        .lcfg            = &lcfg,
+        .runtime_mode    = &runtime_mode,
+        .skip_mpv_draw   = &skip_mpv_draw,
+        .fmt_info        = &fmt_info,
+        .frag_pass       = frag_pass,
+        .frag_mosaic_split = frag_mosaic_split[0] ? frag_mosaic_split : NULL,
+        .frag_lent_native_hq = frag_lent_native_hq,
+        .frag_lent_map   = frag_lent_map,
+        .frag_test       = frag_test,
+        .map_path        = map_path,
+        .map_generate    = map_generate,
+        .lenticular_cli  = use_lenticular,
+        .view_index      = &view_index,
+        .max_views       = max_views,
+        .window          = window,
+        .display         = drm_display,
+        .display_index   = display_index,
+    };
+
     if (runtime_mode == RENDER_OUTPUT_LENTICULAR ||
         runtime_mode == RENDER_OUTPUT_TEST) {
-        renderer_update_screen_mapping(renderer, window, display_index);
+        update_screen_map(&run_ctx);
         if (lcfg.use_map)
             renderer_update_lenticular_params(renderer, &lcfg);
     }
 
-    bool running    = true;
     bool fullscreen = lenticular_fullscreen;
 
     Osd *osd = NULL;
@@ -557,210 +978,156 @@ int main(int argc, char *argv[])
         }
     }
 
-    Uint32 last_ticks = SDL_GetTicks();
-
     // ------------------------------------------------------------------
     // Haupt-Loop @ Display-Hz
     // ------------------------------------------------------------------
-
-    while (running) {
-        SDL_Event event;
-        while (SDL_PollEvent(&event)) {
-            switch (event.type) {
-
-            case SDL_QUIT:
-                running = false;
-                break;
-
-            case SDL_MOUSEMOTION: {
-                if (osd && video_path && !skip_mpv_draw) {
-                    int px, py;
-                    display_window_to_pixel(window, event.motion.x, event.motion.y, &px, &py);
-                    display_drawable_size(window, &draw_w, &draw_h);
-                    osd_on_mouse_move(osd, player, px, py, draw_w, draw_h);
-                }
-                break;
+    if (use_drm_native) {
+        while (running && !g_stop_requested) {
+            AppInputEvent ev;
+            while (display_poll(drm_display, &ev, 4)) {
+                if (ev.type == 2)
+                    player_process_events(player);
+                else if (ev.type == 1)
+                    handle_app_key(&run_ctx, ev.key, ev.shift);
             }
-            case SDL_MOUSEBUTTONDOWN:
-                if (osd && video_path && !skip_mpv_draw &&
-                    event.button.button == SDL_BUTTON_LEFT) {
-                    int px, py;
-                    display_window_to_pixel(window, event.button.x, event.button.y, &px, &py);
-                    display_drawable_size(window, &draw_w, &draw_h);
-                    osd_on_mouse_down(osd, player, px, py, draw_w, draw_h, true);
+
+            player_process_events(player);
+
+            if (runtime_mode != RENDER_OUTPUT_TEST && player->eof)
+                running = false;
+
+            /* Testbild: nur bei Shader-Änderung neu zeichnen */
+            if (runtime_mode == RENDER_OUTPUT_TEST && !renderer_is_dirty(renderer)) {
+                display_poll(drm_display, &ev, 8);
+                continue;
+            }
+
+            if (runtime_mode == RENDER_OUTPUT_LENTICULAR ||
+                runtime_mode == RENDER_OUTPUT_TEST)
+                update_screen_map(&run_ctx);
+
+            display_set_blocking_present(drm_display,
+                runtime_mode == RENDER_OUTPUT_SOURCE);
+
+            display_get_size(drm_display, &draw_w, &draw_h);
+            renderer_draw_size(renderer, player, skip_mpv_draw, draw_w, draw_h);
+            renderer_clear_dirty(renderer);
+            display_swap(drm_display);
+        }
+    } else {
+        Uint32 last_ticks = SDL_GetTicks();
+
+        while (running && !g_stop_requested) {
+            SDL_Event event;
+            while (SDL_PollEvent(&event)) {
+                switch (event.type) {
+
+                case SDL_QUIT:
+                    running = false;
+                    break;
+
+                case SDL_MOUSEMOTION: {
+                    if (osd && video_path && !skip_mpv_draw) {
+                        int px, py;
+                        display_window_to_pixel(window, event.motion.x, event.motion.y, &px, &py);
+                        display_drawable_size(window, &draw_w, &draw_h);
+                        osd_on_mouse_move(osd, player, px, py, draw_w, draw_h);
+                    }
+                    break;
                 }
-                break;
-            case SDL_MOUSEBUTTONUP:
-                if (osd) osd_on_mouse_up(osd);
-                break;
-            case SDL_MOUSEWHEEL:
-                if (osd && video_path && !skip_mpv_draw)
-                    osd_on_wheel(osd, player, event.wheel.y);
-                break;
-
-            case SDL_WINDOWEVENT:
-                screen_map_on_window_event(event.window.event, SDL_GetTicks());
-                if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
-                    event.window.event == SDL_WINDOWEVENT_RESIZED ||
-                    event.window.event == SDL_WINDOWEVENT_MOVED ||
-                    event.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED ||
-                    event.window.event == SDL_WINDOWEVENT_MAXIMIZED ||
-                    event.window.event == SDL_WINDOWEVENT_RESTORED ||
-                    event.window.event == SDL_WINDOWEVENT_EXPOSED) {
-                    display_drawable_size(window, &draw_w, &draw_h);
-                    if (runtime_mode == RENDER_OUTPUT_LENTICULAR ||
-                        runtime_mode == RENDER_OUTPUT_TEST)
-                        renderer_update_screen_mapping(renderer, window, display_index);
-                }
-                break;
-
-            case SDL_KEYDOWN:
-                switch (event.key.keysym.sym) {
-                case SDLK_q:
-                case SDLK_ESCAPE: running = false;              break;
-                case SDLK_SPACE:  player_toggle_pause(player);  break;
-                case SDLK_LEFT:   player_seek(player, -5.0);    break;
-                case SDLK_RIGHT:  player_seek(player,  5.0);    break;
-                case SDLK_f:
-                    apply_fullscreen(&osd_ctx, !fullscreen);
-                    break;
-                case SDLK_r:
-                    fprintf(stderr, "[main] Shader neu laden...\n");
-                    if (renderer_reload_shader(renderer))
-                        fprintf(stderr, "[main] Shader OK\n");
-                    else
-                        fprintf(stderr, "[main] Shader-Fehler (alter Shader bleibt)\n");
-                    break;
-                case SDLK_F3:
-                    runtime_mode = RENDER_OUTPUT_SOURCE;
-                    if (apply_display_mode(renderer, runtime_mode, &lcfg,
-                                           frag_pass, frag_lent_native_hq, frag_lent_map,
-                                           frag_test, map_path, map_generate, &skip_mpv_draw))
-                        fprintf(stderr, "[main] → %s\n", output_mode_label(runtime_mode));
-                    break;
-                case SDLK_F4:
-                    runtime_mode = RENDER_OUTPUT_LENTICULAR;
-                    if (apply_display_mode(renderer, runtime_mode, &lcfg,
-                                           frag_pass, frag_lent_native_hq, frag_lent_map,
-                                           frag_test, map_path, map_generate, &skip_mpv_draw))
-                        fprintf(stderr, "[main] → %s (%s)\n",
-                                output_mode_label(runtime_mode),
-                                lcfg.use_map ? "map" : (lcfg.hq_mode ? "HQ" : "native"));
-                    break;
-                case SDLK_F5:
-                    runtime_mode = RENDER_OUTPUT_TEST;
-                    if (apply_display_mode(renderer, runtime_mode, &lcfg,
-                                           frag_pass, frag_lent_native_hq, frag_lent_map,
-                                           frag_test, map_path, map_generate, &skip_mpv_draw))
-                        fprintf(stderr, "[main] → %s\n", output_mode_label(runtime_mode));
-                    break;
-                case SDLK_F8:
-                    if (runtime_mode == RENDER_OUTPUT_LENTICULAR && !lcfg.use_map) {
-                        lcfg.hq_mode = !lcfg.hq_mode;
-                        lcfg.mstart = 0;
-                        renderer_apply_output_mode(renderer, RENDER_OUTPUT_LENTICULAR, &lcfg);
-                        int virt = lcfg.hq_mode ? (lcfg.wn * lcfg.numViews) : lcfg.numViews;
-                        fprintf(stderr,
-                            "[main] %s-Modus (mstart 0..%d, Schritt=%s)\n",
-                            lcfg.hq_mode ? "HQ" : "Native",
-                            virt - 1,
-                            lcfg.hq_mode ? "1/wn native" : "1 native");
-                    } else if (lcfg.use_map) {
-                        fprintf(stderr, "[main] F8 nicht im Map-Modus (nur Native/HQ)\n");
+                case SDL_MOUSEBUTTONDOWN:
+                    if (osd && video_path && !skip_mpv_draw &&
+                        event.button.button == SDL_BUTTON_LEFT) {
+                        int px, py;
+                        display_window_to_pixel(window, event.button.x, event.button.y, &px, &py);
+                        display_drawable_size(window, &draw_w, &draw_h);
+                        osd_on_mouse_down(osd, player, px, py, draw_w, draw_h, true);
                     }
                     break;
-                case SDLK_LEFTBRACKET:
-                    if (renderer->view_split_active && max_views > 1) {
-                        view_index = (view_index - 1 + max_views) % max_views;
-                        renderer_set_view_index(renderer, view_index);
-                        fprintf(stderr, "[main] view=%d / %d\n", view_index, max_views - 1);
-                    }
+                case SDL_MOUSEBUTTONUP:
+                    if (osd) osd_on_mouse_up(osd);
                     break;
-                case SDLK_RIGHTBRACKET:
-                    if (renderer->view_split_active && max_views > 1) {
-                        view_index = (view_index + 1) % max_views;
-                        renderer_set_view_index(renderer, view_index);
-                        fprintf(stderr, "[main] view=%d / %d\n", view_index, max_views - 1);
-                    }
+                case SDL_MOUSEWHEEL:
+                    if (osd && video_path && !skip_mpv_draw)
+                        osd_on_wheel(osd, player, event.wheel.y);
                     break;
-                case SDLK_F6:
-                case SDLK_F7: {
-                    int dir = (event.key.keysym.sym == SDLK_F6) ? 1 : -1;
-                    SDL_Keymod mod = SDL_GetModState();
-                    bool shift = (mod & KMOD_SHIFT) != 0;
 
-                    if (runtime_mode == RENDER_OUTPUT_LENTICULAR && !lcfg.use_map &&
-                        shift && !lcfg.hq_mode) {
-                        lcfg.viewstart += dir;
-                        renderer_update_lenticular_params(renderer, &lcfg);
-                        fprintf(stderr, "[main] viewstart=%d\n", lcfg.viewstart);
+                case SDL_WINDOWEVENT:
+                    screen_map_on_window_event(event.window.event, SDL_GetTicks());
+                    if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+                        event.window.event == SDL_WINDOWEVENT_RESIZED ||
+                        event.window.event == SDL_WINDOWEVENT_MOVED ||
+                        event.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED ||
+                        event.window.event == SDL_WINDOWEVENT_MAXIMIZED ||
+                        event.window.event == SDL_WINDOWEVENT_RESTORED ||
+                        event.window.event == SDL_WINDOWEVENT_EXPOSED) {
+                        display_drawable_size(window, &draw_w, &draw_h);
+                        if (runtime_mode == RENDER_OUTPUT_LENTICULAR ||
+                            runtime_mode == RENDER_OUTPUT_TEST)
+                            update_screen_map(&run_ctx);
+                    }
+                    break;
+
+                case SDL_KEYDOWN: {
+                    if (event.key.keysym.sym == SDLK_f) {
+                        apply_fullscreen(&osd_ctx, !fullscreen);
                         break;
                     }
-                    if (runtime_mode == RENDER_OUTPUT_LENTICULAR ||
-                        runtime_mode == RENDER_OUTPUT_TEST) {
-                        if (lcfg.use_map && runtime_mode == RENDER_OUTPUT_LENTICULAR) {
-                            lcfg.trackOffset += (float)dir;
-                            renderer_set_track_offset(renderer, lcfg.trackOffset);
-                            fprintf(stderr, "[main] trackOffset=%.0f\n", lcfg.trackOffset);
-                        } else {
-                            adjust_mstart(&lcfg, dir);
-                            renderer_update_lenticular_params(renderer, &lcfg);
-                            if (lcfg.hq_mode &&
-                                (runtime_mode == RENDER_OUTPUT_LENTICULAR ||
-                                 runtime_mode == RENDER_OUTPUT_TEST)) {
-                                int hv = lcfg.wn * lcfg.numViews;
-                                fprintf(stderr, "[main] mstart=%d / %d (HQ, ~1/%d native)\n",
-                                        lcfg.mstart, hv - 1, lcfg.wn);
-                            } else {
-                                fprintf(stderr, "[main] mstart=%d / %d (native)\n",
-                                        lcfg.mstart,
-                                        (lcfg.numViews > 0 ? lcfg.numViews : 1) - 1);
-                            }
-                        }
+                    AppKey key = sdl_key_to_app(event.key.keysym.sym);
+                    if (key != APP_KEY_NONE) {
+                        bool shift = (SDL_GetModState() & KMOD_SHIFT) != 0;
+                        handle_app_key(&run_ctx, key, shift);
                     }
                     break;
                 }
+
+                case SDL_USEREVENT:
+                    if (event.user.code == 0) player_process_events(player);
+                    break;
+
                 default: break;
                 }
-                break;
-
-            case SDL_USEREVENT:
-                if (event.user.code == 0) player_process_events(player);
-                break;
-
-            default: break;
             }
-        }
 
-        if (runtime_mode != RENDER_OUTPUT_TEST && player->eof) running = false;
+            if (runtime_mode != RENDER_OUTPUT_TEST && player->eof) running = false;
 
-        screen_map_tick(SDL_GetTicks());
-        display_drawable_size(window, &draw_w, &draw_h);
-
-        if (runtime_mode == RENDER_OUTPUT_LENTICULAR ||
-            runtime_mode == RENDER_OUTPUT_TEST)
-            renderer_update_screen_mapping(renderer, window, display_index);
-
-        Uint32 now = SDL_GetTicks();
-        float dt = (float)(now - last_ticks) / 1000.f;
-        last_ticks = now;
-        if (osd && video_path && !skip_mpv_draw)
-            osd_update(osd, player, dt);
-
-        renderer_draw(renderer, player, skip_mpv_draw, window);
-        if (osd && video_path && !skip_mpv_draw) {
+            screen_map_tick(SDL_GetTicks());
             display_drawable_size(window, &draw_w, &draw_h);
-            osd_draw(osd, player, draw_w, draw_h);
+
+            if (runtime_mode == RENDER_OUTPUT_LENTICULAR ||
+                runtime_mode == RENDER_OUTPUT_TEST)
+                update_screen_map(&run_ctx);
+
+            Uint32 now = SDL_GetTicks();
+            float dt = (float)(now - last_ticks) / 1000.f;
+            last_ticks = now;
+            if (osd && video_path && !skip_mpv_draw)
+                osd_update(osd, player, dt);
+
+            renderer_draw(renderer, player, skip_mpv_draw, window);
+            if (osd && video_path && !skip_mpv_draw) {
+                display_drawable_size(window, &draw_w, &draw_h);
+                osd_draw(osd, player, draw_w, draw_h);
+            }
+            SDL_GL_SwapWindow(window);
         }
-        SDL_GL_SwapWindow(window);
     }
 
+    if (g_stop_requested)
+        fprintf(stderr, "[main] Beendet durch Signal (SIGTERM/SIGINT)\n");
+
     osd_destroy(osd);
+    if (use_drm_native && drm_display)
+        display_prepare_shutdown(drm_display);
     renderer_destroy(renderer);
     player_destroy(player);
-    SDL_GL_DeleteContext(gl_ctx);
-    SDL_DestroyWindow(window);
-    SDL_Quit();
+    if (use_drm_native) {
+        display_destroy(drm_display);
+    } else {
+        SDL_GL_DeleteContext(gl_ctx);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+    }
     fprintf(stderr, "[main] Beendet.\n");
     return 0;
 }

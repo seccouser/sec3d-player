@@ -1,6 +1,9 @@
 #version 330 core
 // ---------------------------------------------------------------------------
-// lenticular_test.frag – Subpixel-Test (Native + HQ, Referenz-kompatibel)
+// lenticular_test.frag – F5 Rot/Schwarz-Kalibration (Referenz redblackTest)
+//
+// Nur R-Subpixel bei logischem View 0 → rot, alles andere schwarz.
+// Kein Mosaic, kein Vollbild-Rot – feines Streifenmuster zur Phasenjustage.
 // ---------------------------------------------------------------------------
 out vec4 FragColor;
 in  vec2 TexCoord;
@@ -14,7 +17,8 @@ uniform int   u_hq;
 uniform vec2  u_displaySize;
 uniform int   u_screenOffsetX;
 uniform int   u_screenOffsetY;
-uniform int   u_heightAdjust;
+uniform int   u_screenFineX;
+uniform int   u_screenFineY;
 
 int posmod(int a, int b) {
     if (b == 0) return 0;
@@ -22,58 +26,20 @@ int posmod(int a, int b) {
     return (r < 0) ? (r + abs(b)) : r;
 }
 
-ivec3 apply_hq_transform(ivec3 iwert, int yt, int safeViews, float safeWn, float wz_f) {
-    int iwn = int(safeWn);
-    int iwz = int(wz_f);
-    int hqviews  = iwn * safeViews;
-    int hqviews1 = hqviews - 1;
-    int hym = (yt - ((yt / iwn) * iwn)) * iwz;
-
-    int hqwert = hym - ((hym / iwn) * iwn);
-    hqwert = (iwn - 1) - hqwert;
-    if (hqwert < 0) hqwert = -hqwert;
-
-    ivec3 mtmp = ((hqviews1 - iwert) * iwn) + hqwert;
-    iwert = hqviews1 - (mtmp - ((mtmp / hqviews) * hqviews));
-
-    iwert += ivec3(u_mstart);
-    return ivec3(
-        posmod(iwert.r, hqviews),
-        posmod(iwert.g, hqviews),
-        posmod(iwert.b, hqviews)
-    );
-}
-
 void main()
 {
     int safeViews = max(u_numViews, 1);
-    float safeWn  = float(max(u_wn, 1));
-    float wz_f    = float(u_wz);
-    int hqviews   = int(safeWn) * safeViews;
+    float safeWn  = max(u_wn, 1.0);
+    float wz_f    = u_wz;
 
-    ivec2 px     = ivec2(gl_FragCoord.xy);
-    int   height = int(max(u_displaySize.y, 1.0));
-
-    if (px.y >= height / 2) {
-        int period = (u_hq != 0) ? max(hqviews, 1) : safeViews;
-        int stripe = px.x / max(period / 8, 1);
-        if ((stripe % 2) == 0)
-            FragColor = vec4(1.0, 0.0, 0.0, 1.0);
-        else
-            FragColor = vec4(0.0, 0.0, 0.0, 1.0);
-        return;
-    }
-
-    int yt = px.y;
+    int height = int(max(u_displaySize.y, 1.0));
+    int yt     = int(gl_FragCoord.y);
     if (u_flipAngle == 1) {
-        yt = (height - 1) - px.y;
+        yt = (height - 1) - int(gl_FragCoord.y);
     }
 
     float phys_x = gl_FragCoord.x + float(u_screenOffsetX);
     float phys_y = float(yt) - float(u_screenOffsetY);
-    if (u_flipAngle == 0) {
-        phys_y += float(u_heightAdjust);
-    }
     float phys_int_part = floor(phys_y * wz_f / safeWn);
 
     float base_this = phys_x * 3.0 + phys_int_part;
@@ -84,18 +50,15 @@ void main()
         posmod(sr_this.z, safeViews)
     );
 
-    if (u_hq != 0) {
-        iwert = apply_hq_transform(iwert, yt, safeViews, safeWn, wz_f);
-    } else {
-        iwert += ivec3(u_mstart);
-        iwert = ivec3(
-            posmod(iwert.r, safeViews),
-            posmod(iwert.g, safeViews),
-            posmod(iwert.b, safeViews)
-        );
-    }
+    int effectiveMstart = u_mstart + u_screenFineX + u_screenFineY;
+    iwert += ivec3(effectiveMstart);
+    iwert = ivec3(
+        posmod(iwert.r, safeViews),
+        posmod(iwert.g, safeViews),
+        posmod(iwert.b, safeViews)
+    );
 
-    vec4 color = vec4(0.0, 0.0, 0.0, 1.0);
-    if (iwert.r == 0) color = vec4(1.0, 0.0, 0.0, 1.0);
-    FragColor = color;
+    vec3 col = vec3(0.0);
+    if (iwert.r == 0) col.r = 1.0;
+    FragColor = vec4(col, 1.0);
 }

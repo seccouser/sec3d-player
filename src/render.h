@@ -6,6 +6,7 @@
 #include "gl_compat.h"
 #include "player.h"
 #include "map_loader.h"
+#include "screen_map.h"
 #include <SDL2/SDL.h>
 
 // ---------------------------------------------------------------------------
@@ -44,7 +45,7 @@ static inline LenticularConfig lenticular_config_default(void) {
         .mosaicReverse = 0,   // normal: View-0 oben-links
         .use_map       = false,
         .trackOffset   = 0.0f,
-        .hq_mode       = true,   // Standard für Tracking (F8 = Native)
+        .hq_mode       = false,  // Native zuerst (F8 = HQ)
         .viewstart     = 0,
         .screenOffsetX = 0,
         .screenOffsetY = 0,
@@ -95,6 +96,7 @@ typedef struct Renderer {
     GLint   u_heightAdjust;
     GLint   u_calibSize;
     GLint   u_mapSize;
+    GLint   u_debugViews;
 
     int     display_index;
     int     phase_ref_width;
@@ -112,6 +114,8 @@ typedef struct Renderer {
     int              view_index;
     bool             view_split_active;
     bool             nearest_sampling;    // GL_NEAREST für Mosaik/Lentikular
+    bool             composite_dirty;     // Uniform/Modus — Re-Composite ohne neuen mpv-Frame
+    int              fbo_check_frames;    // FBO-Diagnose nach mpv (Rest-Zähler)
 
     // Fenstergröße
     int     win_width;
@@ -168,6 +172,9 @@ bool renderer_reload_shader(Renderer *r);
 // Fragment-Shader zur Laufzeit wechseln (F3/F4/F5).
 bool renderer_switch_fragment(Renderer *r, const char *frag_path);
 
+// Shader vorab kompilieren (F3/F4/F5 ohne Laufzeit-Compile — vermeidet GPU-Hänger).
+void renderer_preload_fragment(Renderer *r, const char *frag_path);
+
 typedef enum {
     RENDER_OUTPUT_SOURCE = 0,   // F3: 2D-Quelle ohne 3D
     RENDER_OUTPUT_LENTICULAR,   // F4: Lentikular-3D
@@ -183,6 +190,14 @@ void renderer_set_display_index(Renderer *r, int display_index);
 
 // Fenster → physische Monitor-Koordinaten (Vollbild/Verschieben/Resize/HiDPI).
 void renderer_update_screen_mapping(Renderer *r, SDL_Window *window, int display_index);
+void renderer_update_screen_mapping_direct(Renderer *r, const PhysicalScreenMapping *map);
+void renderer_draw_size(Renderer *r, Player *p, bool skip_mpv, int width, int height);
+void renderer_update_screen_mapping_direct(Renderer *r, const PhysicalScreenMapping *map);
+void renderer_draw_size(Renderer *r, Player *p, bool skip_mpv, int width, int height);
 
 // mstart / HQ-Uniforms aktualisieren (F6/F7, ohne Shader-Wechsel).
 void renderer_update_lenticular_params(Renderer *r, const LenticularConfig *cfg);
+
+void renderer_mark_dirty(Renderer *r);
+bool renderer_is_dirty(const Renderer *r);
+void renderer_clear_dirty(Renderer *r);

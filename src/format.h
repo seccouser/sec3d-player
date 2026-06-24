@@ -30,6 +30,7 @@ ViewFormat     format_from_string(const char *name);
 
 // Relativer Shader-Pfad für ein View-Split-Format (NULL = passthrough).
 const char    *format_split_shader(ViewFormat fmt);
+bool           format_uses_view_split(ViewFormat fmt);
 
 // Lesbarer Name für Log-Ausgabe.
 const char    *format_name(ViewFormat fmt);

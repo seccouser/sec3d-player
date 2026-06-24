@@ -23,6 +23,7 @@ uniform int  u_heightAdjust;
 // Mosaic-Konfiguration
 uniform int  u_mosaicCols;
 uniform int  u_mosaicRows;
+uniform int  u_mosaicReverse;
 
 // ---------------------------------------------------------------------------
 // Positives Modulo
@@ -68,11 +69,17 @@ vec2 getViewUV(int view)
     int tiles = max(cols * rows, 1);
 
     int tileIndex = posmod(view, tiles);
-    int col = (cols - 1) - (tileIndex % cols);  // gespiegelt: Tile 0 = rechts
-    int row = tileIndex / cols;
+    int col, row;
+    if (u_mosaicReverse != 0) {
+        col = (cols - 1) - (tileIndex % cols);
+        row = (rows - 1) - (tileIndex / cols);
+    } else {
+        col = tileIndex % cols;
+        row = tileIndex / cols;
+    }
 
     vec2 grid = vec2(float(cols), float(rows));
-    return (mosaicContentUV() + vec2(float(col), float(row))) / grid;
+    return (TexCoord + vec2(float(col), float(row))) / grid;
 }
 
 // ---------------------------------------------------------------------------
